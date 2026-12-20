@@ -1,0 +1,9 @@
+# Compiled Java bytecode (generated from src/ by javac -d bin / out ...)
+bin/
+out/
+*.class
+
+# OS / IDE files
+.DS_Store
+.vscode/
+.idea/
