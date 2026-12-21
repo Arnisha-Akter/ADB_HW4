@@ -2,7 +2,7 @@
 
 Complete Java implementation, automated correctness tests, and benchmark evaluation for **Homework 4** (custom transaction management, SQL isolation levels, deadlock avoidance, atomic lock acquisition, and wait-for graph deadlock resolution), built inside the starter repository `adb_2024_task_4`.
 
-> **Environment:** macOS, OpenJDK 27.0.1, raw benchmark data saved in [`results/hw4_results.csv`](results/hw4_results.csv).
+> **Environment:** all numbers below come from one run of `BenchmarkSuite --all` on the final code (Linux, 4 cores, OpenJDK 21). Raw data: [`results/hw4_results.csv`](results/hw4_results.csv). Absolute times vary by machine; the comparisons between protocols are what matter.
 
 ---
 
@@ -22,7 +22,7 @@ adb_2024_task_4/
 │       ├── LockManager.java                # Mutex-protected lock manager for Tasks 2, 3, and 4
 │       ├── WaitForGraph.java               # Directed WFG with iterative 3-color DFS cycle detection (Task 4)
 │       ├── AbortException.java             # Lightweight stackless exception for cooperative abort unwinding
-│       ├── CorrectnessTests.java           # 14 automated unit + concurrency integrity tests
+│       ├── CorrectnessTests.java           # 15 automated unit, concurrency and starvation tests
 │       └── BenchmarkSuite.java             # CLI runner for --task1, --task2, --task3, --task4, --all
 ├── results/
 │   └── hw4_results.csv                     # Full measured results from BenchmarkSuite --all
@@ -38,7 +38,7 @@ adb_2024_task_4/
 mkdir -p bin
 javac -d bin src/adb_homework_4/*.java src/ToyExample.java
 
-# 2. Run automated correctness tests (14/14 checks)
+# 2. Run automated correctness tests (15/15 checks)
 java -cp bin adb_homework_4.CorrectnessTests
 
 # 3. Run individual benchmark suites or everything
@@ -65,41 +65,57 @@ java -Xmx4g -cp bin adb_homework_4.LockingTable
 
 ### 1a) All Four SQL Isolation Levels (`5,000,000` tuples, `10` writers, `100` updates/task, `ADDITIONAL_WRITE_COST = 10 ms`)
 
-| Isolation Level | Total (ms) | Writers (ms) | Reader Runs | Reader Avg (ms) | Dirty Reads | Non-Repeatable | Finished | Status |
+| Isolation Level | Total (ms) | Writers (ms) | Reader full runs | Reader Avg (ms) | Dirty Reads | Non-Repeatable | Finished | Status |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| `READ_UN_COMMITED` | 1,234 | 1,232 | 93 | 13.2 | **94,766** | **458** | 10/10 | OK |
-| `READ_COMMITED` | 1,381 | 1,214 | 1 | 1,380.0 | **0** | **8** | 10/10 | OK |
-| `REPEATABLE_READ` | 15,056 | 15,056 | 0 | 0.0 | **0** | **0** | 3/10 | **DEADLOCK** |
-| `SERIAL` (`USE_TABLE_LOCKS`) | 12,198 | 12,164 | 2 | 6,098.5 | **0** | **0** | 10/10 | OK |
+| `READ_UN_COMMITED` | 1,131 | 1,074 | 17 | 64.1 | **16,680** | **502** | 10/10 | OK |
+| `READ_COMMITED` | 1,576 | 1,076 | 1 | 1,539.0 | **0** | **8** | 10/10 | OK |
+| `REPEATABLE_READ` | 15,076 | – | 0 | – | **0** | **0** | 0/10 | **DEADLOCK** |
+| `SERIAL` (`USE_TABLE_LOCKS`) | 10,618 | 10,440 | 2 | 5,294.5 | **0** | **0** | 10/10 | OK |
+
+Anomalies appear exactly where the level allows them and never where it forbids them. Stronger isolation costs time: `SERIAL` writers take about **10×** longer than `READ_COMMITED`, and `REPEATABLE_READ` does not finish at all.
 
 **How locking ensures each isolation level:**
-- **`READ_UN_COMMITED`:** No locks at all. Writers modify tuples freely and the Reader reads without waiting — hence fast scans (13.2 ms), but both dirty reads (94,766) and non-repeatable reads (458) occur.
-- **`READ_COMMITED`:** Writers hold exclusive row write locks until `COMMIT` (preventing dirty reads — `0` observed!). The Reader acquires a short shared lock (`1` semaphore permit), reads the tuple, and **immediately releases it**. Between Pass 1 and Pass 2 a Writer can commit an update, producing non-repeatable reads (`8` observed!).
-- **`REPEATABLE_READ`:** Strict 2-Phase Locking (2PL). Both Writers and Reader hold all acquired locks until the end of the transaction (Reader releases read locks only during Pass 2 after re-reading). This eliminates dirty reads and non-repeatable reads, **but does not prevent deadlocks** (`3/10` committed before the 15 s timeout).
-- **`SERIAL` (`USE_TABLE_LOCKS`):** A single FIFO table semaphore (`new Semaphore(1, true)`) serializes every Reader and Writer completely. Zero anomalies and zero deadlocks, but writers take **~10× longer** (`12,198 ms` vs. `1,234 ms`).
+- **`READ_UN_COMMITED`:** No locks at all. Writers modify tuples freely and the Reader reads without waiting, so it scans fast (17 full runs), but both dirty reads and non-repeatable reads occur.
+- **`READ_COMMITED`:** Writers hold exclusive row write locks until `COMMIT` (no dirty reads). The Reader takes a short shared lock (`1` semaphore permit), reads the tuple and **releases it immediately**. A writer can commit between Pass 1 and Pass 2, so non-repeatable reads occur (`8` observed).
+- **`REPEATABLE_READ`:** Strict 2PL. Writers hold write locks until commit; the Reader keeps every read lock from Pass 1 until Pass 2 has re-read that tuple. No dirty or non-repeatable reads, **but deadlocks** (`0/10` writers finished before the 15 s timeout).
+- **`SERIAL` (`USE_TABLE_LOCKS`):** One FIFO table semaphore (`new Semaphore(1, true)`) runs every Reader and Writer one after another. Zero anomalies and zero deadlocks, but slow.
+
+> "DEADLOCK" in Task 1 means not all writers finished within the timeout (15 s for 1a, 12 s for 1b, 8 s writers-only). Plain 2PL has no deadlock detection, so a stall is the observable symptom.
 
 ### 1b) Smallest Number of Writer Tasks Without Deadlocks (`REPEATABLE_READ`, `STANDARD_2PL`)
 
-- **With `Reader` + `Writer` (`5,000,000` tuples, `q/t ∈ {50, 100, 200}`):** **Even `1` writer + `1` reader deadlocks (`0/1`)**! Why: the Reader scans `0 → 5M` holding shared read locks on `[0, r)`, while a single Writer updates random tuples — as soon as the Writer holds `tid > r` and requests `tid < r`, and the Reader advances to `tid > r`, a 2-node `Reader ↔ Writer` cycle forms immediately.
-- **Writers only (no Reader, `1,000` tuples, `50` q/task, `write = 5 ms`) to isolate Writer–Writer deadlocks:**
+**With Reader, `5,000,000` tuples, `write = 5 ms`** (cells: writers finished within 12 s):
+
+| updates per writer (q) ↓ / writers → | 1 | 2 | 5 | 10 |
+|---|:---:|:---:|:---:|:---:|
+| q = 1 | 1/1 | 2/2 | 5/5 | 10/10 |
+| q = 2 | 1/1 | 2/2 | 5/5 | 10/10 |
+| q = 5 | **0/1** | **1/2** | **4/5** | **8/10** |
+| q = 10 | **0/1** | **0/2** | **1/5** | **3/10** |
+| q = 50 | **0/1** | **0/2** | **0/5** | **2/10** |
+| q = 100 | **0/1** | **0/2** | **0/5** | **0/10** |
+
+**Answer:** with the default `numQueriesPerTask = 100`, **no number of writers is deadlock-free: even 1 writer deadlocks with the Reader**. Every deadlock is Reader ↔ Writer: the Reader holds read locks on the scanned prefix `[0, r)` and waits for a tuple a writer holds, while that writer waits for a tuple inside the prefix. With `q = 1` a writer never waits while holding a lock, so it cannot be part of a cycle; `q ≤ 2` never deadlocked in our runs, from `q = 5` on deadlocks appear.
+
+**Writers only** (no Reader, `1,000` tuples, `50` q/task, `write = 5 ms`) to isolate Writer–Writer deadlocks:
 
 | `numTasks` | Total (ms) | Finished | Status |
 |---:|---:|---:|---|
-| 1 | 300 | 1/1 | OK |
-| 2 | 328 | 2/2 | OK |
-| 3 | 619 | 3/3 | OK |
-| 4 | 8,016 | 1/4 | **DEADLOCK** |
-| 6 | 8,040 | 0/6 | **DEADLOCK** |
+| 1 | 260 | 1/1 | OK |
+| 2 | 281 | 2/2 | OK |
+| 3 | 536 | 3/3 | OK |
+| 4 | 8,012 | 1/4 | **DEADLOCK** |
+| 6 | 8,018 | 0/6 | **DEADLOCK** |
 
-With writers only at `1,000` tuples / `50` updates per task, **`numTasks = 3`** was the largest deadlock-free run (deadlocks appear reliably from `numTasks = 4` upward).
+Without the Reader, **3 writers** was the largest deadlock-free setting; deadlocks appear from 4 writers on.
 
 ---
 
 ## Task 2: Deadlock Avoidance (Timestamp Protocol)
 
 Implemented in `LockManager.java` using two timestamp-based preemption protocols (strict 2PL, `REPEATABLE_READ`):
-1. **`WOUND_WAIT_OLD` (Favor Old):** Smaller `timestamp` wins. When an older transaction requests a lock held by a younger transaction, it immediately **wounds** (requests abort of) the younger holder and waits for its rollback. A younger requester always waits for an older holder. Original timestamps are preserved across restarts → **strictly starvation-free** (the oldest transaction can never be wounded).
-2. **`WOUND_WAIT_YOUNG` (Favor Young):** Larger `timestamp` wins. When a younger transaction requests a lock held by an older transaction, it immediately wounds the older holder. Wait edges only point `older → younger`, so cycles are impossible. *(Note: in a closed batch, keeping initial timestamps lets the youngest writer finish first without ping-pong; in an open stream where new transactions arrive continuously, favoring younger can **starve** older transactions indefinitely.)*
+1. **`WOUND_WAIT_OLD` (Favor Old):** Smaller `timestamp` wins. When an older transaction requests a lock held by a younger one, it immediately **wounds** (requests abort of) the younger holder and waits for its rollback. A younger requester waits for an older holder. Waits only go young → old, so no cycle. Original timestamps are kept across restarts, so every transaction eventually becomes the oldest: **no starvation**.
+2. **`WOUND_WAIT_YOUNG` (Favor Young):** Larger `timestamp` wins. When a younger transaction requests a lock held by an older one, it wounds the older holder. Waits only go old → young, so no cycle. A restarted transaction stays old and can be hit again; the Reader keeps its first (oldest) timestamp in this variant, so it is aborted often.
 
 ### Synchronization & Correctness Argument
 - **Single lock-manager mutex (`ReentrantLock(true)`):** Conflict checks, timestamp comparisons, wound flags, and `Condition.signalAll()` wakeups execute atomically — preventing TOCTOU races and lost wakeups.
@@ -107,51 +123,59 @@ Implemented in `LockManager.java` using two timestamp-based preemption protocols
 - **Atomic commit-vs-wound check (`tryCommitWriteLocks`):** Under the mutex, the committing thread checks `!isAbortRequested()`, sets `comitted = true`, and releases all locks atomically. A wound either happens before commit (causing full rollback) or never happens (locks already freed).
 - **Reverse-order rollback:** Before-images are restored from `size-1` down to `0` **while all write locks are still held**, then locks are released. No other transaction can ever observe partially rolled-back state.
 
-### Benchmark Comparison (`5M` tuples, `10` writers, `100` q/task, `write = 10 ms`)
+- **Aborts are cooperative, not instantaneous:** a wounded writer that is in the middle of its (simulated 10 ms) update notices the wound at its next lock request or at the commit check, and then rolls back. Waiting victims are woken at once via their `Condition`; all waits are timed (50 ms), so no wakeup can be lost.
+
+### Benchmark Comparison (`5M` tuples, `10` writers + Reader, `100` q/task, `write = 10 ms`)
 
 | Variant | Total (ms) | Writers (ms) | Reader Runs | Reader Avg (ms) | Dirty | Non-Rep | Aborts | Max Abr/Tx | Fin |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `SERIAL` (Task 1) | 12,262 | 12,227 | 2 | 6,131.0 | 0 | 0 | 0 | 0 | 10/10 |
-| `REPEATABLE_READ` (Task 1) | 15,056 | 15,056 | 0 | 0.0 | 0 | 0 | 0 | 0 | 3/10 (DL) |
-| **`WOUND_WAIT_OLD`** | **1,480** | **1,388** | 2 | **740.0** | 0 | 0 | 19 | 2 | 10/10 |
-| **`WOUND_WAIT_YOUNG`** | **1,332** | **1,229** | 1 | 1,331.0 | 0 | 0 | 1 | 1 | 10/10 |
+| `SERIAL` (Task 1) | 10,594 | 10,516 | 2 | 5,283.5 | 0 | 0 | 0 | 0 | 10/10 |
+| `REPEATABLE_READ` (Task 1) | 15,076 | – | 0 | – | 0 | 0 | – | – | 0/10 (DL) |
+| **`WOUND_WAIT_OLD`** | 2,418 | **1,621** | 2 | 1,199.0 | 0 | 0 | 24 | 4 | 10/10 |
+| **`WOUND_WAIT_YOUNG`** | 1,532 | **1,050** | 1 | 1,522.0 | 0 | 0 | 1 | 1 | 10/10 |
 
-Both variants achieve **0 dirty reads**, **0 non-repeatable reads**, **0 deadlocks**, and are **8.3×–9.2× faster than `SERIAL`**!
+Both variants have **0 dirty reads, 0 non-repeatable reads, 0 deadlocks, 0 leaked locks**, and writers finish **6.5×–10× faster than `SERIAL`**. Favor old aborts more here (24 vs. 1). A likely reason: in favor old the Reader gets a fresh, young timestamp after each committed scan, so older writers that need a tuple in its scanned range wound it.
 
-**High-contention (`2,000` tuples, `10` writers + Reader, `80` q/task, `write = 5 ms`):**
-- `WOUND_WAIT_OLD`: `3,673 ms`, 2 reader runs, `54` aborts (`max = 11`/tx), `10/10 OK`.
-- `WOUND_WAIT_YOUNG`: `3,377 ms`, 1 reader run, `50` aborts (`max = 15`/tx), `10/10 OK`.
+**High contention (`2,000` tuples, `10` writers + Reader, `80` q/task, `write = 5 ms`):**
+
+| Variant | Writers (ms) | Reader Runs | Aborts | Max Abr/Tx | Fin |
+|---|---:|---:|---:|---:|---:|
+| `WOUND_WAIT_OLD` | 3,090 | 2 | 70 | 18 | 10/10 |
+| `WOUND_WAIT_YOUNG` | 2,747 | 12 | 46 | 15 | 10/10 |
 
 ---
 
 ## Task 3: Atomic Lock-Acquisition Phase (Conservative 2PL)
 
-Each Writer attempts to acquire **all** `ids_to_update` write locks up front (`LockManager.tryAcquireAllWriteLocks`) without blocking. On the very first conflict, it immediately releases **all** locks acquired so far in reverse order, sleeps according to `WaitStrategy`, and retries. Once all locks are held, Phase 2 executes all updates with zero conflicts, zero aborts, and zero deadlocks.
+Each Writer tries to acquire **all** `ids_to_update` write locks up front (`LockManager.tryAcquireAllWriteLocks`) without blocking. On the first conflict it releases **all** locks acquired so far, sleeps according to `WaitStrategy`, and retries. The whole attempt runs inside one critical section of the lock-manager mutex, so no other transaction ever sees a half-acquired lock set. Once all locks are held, the writer performs its updates with zero conflicts and commits. A writer never waits while holding a lock, so no deadlock can form.
 
-### 3a) Waiting Strategies Comparison (`2,000` tuples, `10` writers, `80` q/task, `write = 5 ms`, no Reader)
+**Starvation fix:** under `REPEATABLE_READ` the Reader re-runs back to back and almost always holds read locks on most of the table, so an atomic writer (which needs all its tuples free at the same moment) could fail forever. After `ATOMIC_STARVATION_THRESHOLD = 10` failed attempts a writer marks itself *starving*; the Reader does not start its next scan until no writer is starving. Covered by the regression test "Atomic writers do not starve behind the Reader" (before the fix only 8–9 of 10 writers finished within the timeout in the head-to-head workload; now 10/10).
 
-| `WaitStrategy` | Total (ms) | Aborts | Status |
+### 3a) Waiting Strategies (`2,000` tuples, `10` writers, `80` q/task, `write = 5 ms`, no Reader)
+
+| `WaitStrategy` | Writers (ms) | Failed attempts | Status |
 |---|---:|---:|---|
-| `FIXED_SHORT` (5 ms) | **4,457** | 0 | 10/10 OK |
-| `RANDOM_UNIFORM` ([1, 20] ms) | **4,457** | 0 | 10/10 OK |
-| `FIXED_LONG` (25 ms) | 4,497 | 0 | 10/10 OK |
-| `EXPONENTIAL_JITTER` (2 ms → 100 ms) | 4,537 | 0 | 10/10 OK |
-| `LINEAR_BACKOFF` (`attempt * 2` ms → 100 ms) | 4,565 | 0 | 10/10 OK |
+| `FIXED_SHORT` (5 ms) | **3,799** | 3,173 | 10/10 OK |
+| `RANDOM_UNIFORM` ([1, 20] ms) | 3,823 | 1,525 | 10/10 OK |
+| `FIXED_LONG` (25 ms) | 3,862 | 663 | 10/10 OK |
+| `EXPONENTIAL_JITTER` (2 ms → 100 ms) | 3,908 | 365 | 10/10 OK |
+| `LINEAR_BACKOFF` (`attempt * 2` ms → 100 ms) | 4,213 | 365 | 10/10 OK |
 
-At moderate contention, all five strategies finish within **~2.4%** of each other (`4,457–4,565 ms`), because total runtime is dominated by serialized write execution (`10 × 80 × 5 ms = 4,000 ms`).
+The strategy has **little impact on finish time** (3.8–4.2 s, within ~11 %): with 80 of 2,000 tuples per writer, two writers share at least one tuple most of the time, so the run is close to serial and dominated by write work (`10 × 80 × 5 ms = 4,000 ms`). The strategies mainly change the number of failed attempts (3,173 for fixed-short vs. 365 for the backoff strategies), i.e. CPU wasted on retries. Linear backoff is slowest because after many failures writers sleep longer than necessary.
 
 ### 3b) Task 2 vs. Task 3 Across `numQueriesPerTask` (`2,000` tuples, `10` writers, `write = 3 ms`, no Reader)
 
 | `numQueriesPerTask` | `WOUND_WAIT_OLD` (ms / aborts) | `WOUND_WAIT_YOUNG` (ms / aborts) | `ATOMIC_ACQUIRE` (ms / aborts) |
 |---:|---:|---:|---:|
-| 25 | **234 ms** / 5 | 266 ms / 6 | 493 ms / 0 |
-| 50 | 1,003 ms / 19 | **913 ms** / 19 | 1,061 ms / 0 |
-| 100 | **3,316 ms** / 54 | 3,453 ms / 59 | 3,873 ms / 0 |
-| 200 | **7,282 ms** / 94 | 7,290 ms / 90 | 7,616 ms / 0 |
+| 25 | **203** / 5 | 243 / 6 | 389 / 0 |
+| 50 | 893 / 22 | **782** / 19 | 1,009 / 0 |
+| 100 | **2,880** / 47 | 3,051 / 53 | 3,389 / 0 |
+| 200 | **6,354** / 87 | 6,363 / 85 | 6,488 / 0 |
 
-- **`WOUND_WAIT_OLD` / `YOUNG` consistently beat `ATOMIC_ACQUIRE`**, especially at small `numQueriesPerTask` (`234 ms` vs. `493 ms` at `q=25`), because Writers execute non-conflicting updates in parallel and don't wait to acquire every lock before starting.
-- As `numQueriesPerTask` grows, rollback/abort work rises steeply for Task 2 (`5 → 94` aborts), narrowing the gap with Task 3 (`7,282` vs. `7,616 ms` at `q=200`), which never wastes time undoing partial updates.
-- **With `Reader` on `5,000,000` tuples (`10` writers, `100` q/task, `write = 10 ms`):** `ATOMIC_ACQUIRE` completed in **`7,437 ms`** with **`96` Reader scans**, `0` dirty, `0` non-repeatable, `0` aborts (slower than Task 2's `1,332–1,480 ms` because Writers wait for the Reader to finish scanning before all 100 locks are simultaneously free).
+- **Task 2 is always a bit faster than Task 3**, most clearly at small `q` (`203 ms` vs. `389 ms` at `q = 25`): with timestamps a writer starts updating right away and only waits for the tuple it actually conflicts on, while an atomic writer waits until the whole conflicting transaction is done, plus its sleep.
+- In exchange **Task 3 never aborts and never rolls back** (0 vs. 47–87 aborts at `q = 100–200`).
+- The gap shrinks as `q` grows (`6,354` vs. `6,488 ms` at `q = 200`), because with many tuples per writer every protocol becomes nearly serial.
+- **With Reader on `5,000,000` tuples** (`10` writers, `100` q/task, `write = 10 ms`): `ATOMIC_ACQUIRE` writers finished in **`2,624 ms`**, 2 Reader runs, 0 dirty, 0 non-repeatable, 0 aborts, 38 failed attempts.
 
 ---
 
@@ -175,24 +199,27 @@ Implemented in [`WaitForGraph.java`](src/adb_homework_4/WaitForGraph.java) and i
    - Preserves original `timestamp` across restarts for both Writers and aborted Readers (Reader gets a fresh timestamp and resets `abortCount = 0` only after **committing** a scan, so a looping Reader cannot permanently monopolize "oldest" status).
    - Combined with `STARVATION_THRESHOLD = 3` and oldest-transaction protection, every transaction makes bounded progress and commits.
 5. **Implementation & Testing Plan (`CorrectnessTests.java`):**
-   - Built bottom-up: (1) standalone `WaitForGraph` unit tests (empty, self-loop, diamond DAG, 2-cycle, 3-cycle, edge/node removal), (2) victim selection & starvation-protection test, (3) rollback before-image restoration & leak test, (4) deterministic cross-lock 2-writer deadlock tests for all 4 protocols, (5) high-contention concurrent stress tests (`12` writers + `Reader`, `80` q/task on `150` tuples) asserting 0 dirty reads, 0 non-repeatable reads, 0 leaked locks, and empty final WFG. All **14/14 tests pass**.
+   - Built bottom-up: (1) standalone `WaitForGraph` unit tests (empty, self-loop, diamond DAG, 2-cycle, 3-cycle, edge/node removal), (2) victim selection & starvation-protection test, (3) rollback before-image restoration & leak test, (4) deterministic cross-lock 2-writer deadlock tests for all 4 protocols, (5) high-contention concurrent stress tests (`12` writers + `Reader`, `80` q/task on `150` tuples) asserting 0 dirty reads, 0 non-repeatable reads, 0 leaked locks, and empty final WFG, (6) a regression test that atomic writers do not starve behind the Reader. All **15/15 tests pass**.
 
 ### Benchmark & Head-to-Head Comparison
 
 **Standard `5,000,000` tuples (`10` writers + Reader, `100` q/task, `write = 10 ms`):**
-- `WAIT_FOR_GRAPH`: **`4,593 ms`** (`writers: 4,462 ms`), `2` Reader runs (`2,296 ms` avg), `0` dirty, `0` non-repeatable, `23` aborts (`max = 3`/tx), `10/10 OK`.
+- `WAIT_FOR_GRAPH`: writers **`3,523 ms`** (total `4,218 ms`), `1` Reader run (`4,202 ms`), `0` dirty, `0` non-repeatable, **`21` deadlocks detected and resolved** (`21` aborts, `max = 3`/tx), `10/10 OK`.
 
 **High-contention head-to-head (`2,000` tuples, `10` writers + Reader, `100` q/task, `write = 5 ms`):**
 
-| Protocol | Total (ms) | Reader Runs | Dirty | Non-Rep | Aborts | Max Abr/Tx | Fin | Status |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| `SERIAL` | 6,162 | 29 | 0 | 0 | 0 | 0 | 10/10 | OK |
-| `WOUND_WAIT_OLD` | **5,373** | 3 | 0 | 0 | 66 | 18 | 10/10 | OK |
-| `WOUND_WAIT_YOUNG` | 5,687 | 1 | 0 | 0 | 81 | 22 | 10/10 | OK |
-| `ATOMIC_ACQUIRE` (Exp.) | 60,007 | 2,156,938 | 0 | 0 | 0 | 0 | **9/10** | **STARVED** |
-| **`WAIT_FOR_GRAPH`** | 5,700 | 2 | 0 | 0 | **37** | **14** | 10/10 | OK |
+| Protocol | Writers (ms) | Reader Runs | Reader Avg (ms) | Dirty | Non-Rep | Aborts | Max Abr/Tx | Fin | Status |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `SERIAL` | 5,236 | 28 | 187.4 | 0 | 0 | 0 | 0 | 10/10 | OK |
+| `WOUND_WAIT_OLD` | **4,564** | 3 | 1,521.0 | 0 | 0 | 95 | 18 | 10/10 | OK |
+| `WOUND_WAIT_YOUNG` | 4,802 | 4 | 1,200.3 | 0 | 0 | 80 | 21 | 10/10 | OK |
+| `ATOMIC_ACQUIRE` (Exp.) | 5,310 | 19 | 279.5 | 0 | 0 | 0 | 0 | 10/10 | OK |
+| `WAIT_FOR_GRAPH` | 6,390 | 3 | 2,130.0 | 0 | 0 | 70 | 15 | 10/10 | OK |
 
 ### Key Takeaways
-- **`WAIT_FOR_GRAPH` cuts aborts nearly in half** compared to timestamp avoidance (`37` vs. `66–81` aborts; `max 14` vs. `18–22`/tx), because it only aborts on **actual** cycles instead of speculative timestamp conflicts.
-- **`WOUND_WAIT_OLD`** achieved the best total latency in both 5M-tuple (`1,480 ms`) and high-contention (`5,373 ms`) runs while remaining strictly starvation-free.
-- **`ATOMIC_ACQUIRE` starved the 10th writer** under the tiny `2,000`-tuple + fast-`Reader` workload: the Reader scanned the entire table in `< 0.03 ms` (`2.15M` scans!), repeatedly blocking the sleeping Writer's non-blocking `tryAcquireAll`. This highlights the classic trade-off of non-blocking conservative locking without reader admission control/fairness.
+- **All protocols are correct:** 0 dirty reads, 0 non-repeatable reads, 0 leaked locks, all writers commit.
+- **Under heavy contention every protocol ends up close to serial** (4.6–6.4 s vs. 5.2 s for `SERIAL`). `WOUND_WAIT_OLD` was fastest here.
+- **`WAIT_FOR_GRAPH` aborts less than the timestamp protocols** (70 vs. 80–95), because it only aborts on real cycles instead of on every timestamp conflict, but it was the slowest in this workload: transactions wait in a real cycle until it is detected, and victims back off with exponential jitter (up to 80 ms) before retrying.
+- **On 5M tuples (few conflicts)** the graph resolves 21 deadlocks and finishes writers in 3.5 s, about 3× faster than `SERIAL`, but slower than the timestamp protocols (1.0–1.6 s).
+- **`ATOMIC_ACQUIRE` never aborts** and, thanks to the starvation fix, now finishes 10/10 with the Reader; it lets the Reader run most often (19 runs) of all non-serial protocols.
+- **Next (HW5):** the lock-manager mutex is created fair (`ReentrantLock(true)`), which is slow under contention; a striped or non-fair lock table is the obvious optimization.
